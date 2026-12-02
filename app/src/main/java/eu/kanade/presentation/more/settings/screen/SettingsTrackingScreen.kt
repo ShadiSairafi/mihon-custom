@@ -22,6 +22,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.ReadOnlyComposable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
@@ -48,6 +49,7 @@ import eu.kanade.tachiyomi.data.track.anilist.AnilistApi
 import eu.kanade.tachiyomi.data.track.bangumi.BangumiApi
 import eu.kanade.tachiyomi.data.track.comick.ComickApi
 import eu.kanade.tachiyomi.data.track.hikka.HikkaApi
+import eu.kanade.tachiyomi.data.track.kitsu.KitsuLibraryAutoLinker
 import eu.kanade.tachiyomi.data.track.mangabaka.MangaBakaApi
 import eu.kanade.tachiyomi.data.track.myanimelist.MyAnimeListApi
 import eu.kanade.tachiyomi.data.track.shikimori.ShikimoriApi
@@ -90,7 +92,10 @@ data object SettingsTrackingScreen : SearchableSettings {
         val context = LocalContext.current
         val trackPreferences = remember { context.appGraph.trackPreferences }
         val trackerManager = remember { context.appGraph.trackerManager }
+        val kitsuAutoLinker = remember { context.appGraph.kitsuLibraryAutoLinker }
         val sourceManager = remember { context.appGraph.sourceManager }
+        val kitsuAutoLinkState by kitsuAutoLinker.state.collectAsState()
+        val isKitsuLoggedIn by trackerManager.kitsu.isLoggedInFlow.collectAsState(trackerManager.kitsu.isLoggedIn)
 
         var dialog by remember { mutableStateOf<Any?>(null) }
         dialog?.run {
@@ -185,6 +190,21 @@ data object SettingsTrackingScreen : SearchableSettings {
                         tracker = trackerManager.comick,
                         login = { context.openInBrowser(ComickApi.authUrl(), forceDefaultBrowser = true) },
                         logout = { dialog = LogoutDialog(trackerManager.comick) },
+                    ),
+                    Preference.PreferenceItem.TextPreference(
+                        title = stringResource(MR.strings.kitsu_auto_link_title),
+                        subtitle = when (val linkState = kitsuAutoLinkState) {
+                            KitsuLibraryAutoLinker.State.Idle -> stringResource(MR.strings.kitsu_auto_link_summary)
+                            is KitsuLibraryAutoLinker.State.Running -> stringResource(
+                                MR.strings.kitsu_auto_link_running,
+                                linkState.processed,
+                                linkState.total,
+                                linkState.linked,
+                                linkState.currentTitle,
+                            )
+                        },
+                        visible = isKitsuLoggedIn || kitsuAutoLinkState is KitsuLibraryAutoLinker.State.Running,
+                        onClick = { kitsuAutoLinker.toggleStartOrCancel() },
                     ),
                     Preference.PreferenceItem.InfoPreference(stringResource(MR.strings.tracking_info)),
                 ),

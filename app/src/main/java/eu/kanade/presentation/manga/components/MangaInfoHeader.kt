@@ -254,7 +254,9 @@ fun ExpandableMangaDescription(
     description: String?,
     tagsProvider: () -> List<String>?,
     notes: String,
+    sourceName: String? = null,
     onTagSearch: (String) -> Unit,
+    onTagLibrarySearch: ((String) -> Unit)? = null,
     onCopyTagToClipboard: (tag: String) -> Unit,
     onEditNotes: () -> Unit,
     modifier: Modifier = Modifier,
@@ -292,12 +294,29 @@ fun ExpandableMangaDescription(
                     onDismissRequest = { showMenu = false },
                 ) {
                     DropdownMenuItem(
-                        text = { Text(text = stringResource(MR.strings.action_search)) },
+                        text = {
+                            Text(
+                                text = if (!sourceName.isNullOrBlank()) {
+                                    stringResource(MR.strings.action_search_in_source, sourceName)
+                                } else {
+                                    stringResource(MR.strings.action_search)
+                                },
+                            )
+                        },
                         onClick = {
                             onTagSearch(tagSelected)
                             showMenu = false
                         },
                     )
+                    if (onTagLibrarySearch != null) {
+                        DropdownMenuItem(
+                            text = { Text(text = stringResource(MR.strings.action_search_in_library)) },
+                            onClick = {
+                                onTagLibrarySearch(tagSelected)
+                                showMenu = false
+                            },
+                        )
+                    }
                     DropdownMenuItem(
                         text = { Text(text = stringResource(MR.strings.action_copy_to_clipboard)) },
                         onClick = {

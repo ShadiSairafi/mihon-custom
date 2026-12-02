@@ -90,7 +90,7 @@ fun EntryProviderScope<NavKey>.appEntries() {
 
     entry<BrowseSourceRoute> { route ->
         LocalAssistContentManager.current.Provide(route) {
-            BrowseSourceScreen(route.sourceId, route.listingQuery)
+            BrowseSourceScreen(route.sourceId, route.listingQuery, route.genre)
         }
     }
     entry<ExtensionDetailsRoute> { route ->

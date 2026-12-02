@@ -25,6 +25,8 @@ import eu.kanade.core.util.insertSeparators
 import eu.kanade.domain.base.BasePreferences
 import eu.kanade.domain.chapter.interactor.GetAvailableScanlators
 import eu.kanade.domain.chapter.interactor.SetReadStatus
+import eu.kanade.domain.manga.duplicate.SmartDuplicateDetector
+import eu.kanade.domain.manga.duplicate.SmartDuplicateMatch
 import eu.kanade.domain.manga.interactor.GetExcludedScanlators
 import eu.kanade.domain.manga.interactor.SetExcludedScanlators
 import eu.kanade.domain.manga.interactor.UpdateManga
@@ -67,6 +69,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.flow.stateIn
@@ -127,6 +130,7 @@ class MangaViewModel(
     private val downloadCache: DownloadCache,
     private val getMangaAndChapters: GetMangaWithChapters,
     private val getDuplicateLibraryManga: GetDuplicateLibraryManga,
+    private val smartDuplicateDetector: SmartDuplicateDetector,
     private val getAvailableScanlators: GetAvailableScanlators,
     private val getExcludedScanlators: GetExcludedScanlators,
     private val setExcludedScanlators: SetExcludedScanlators,
@@ -256,17 +260,22 @@ class MangaViewModel(
         .distinctUntilChanged()
         .onStart { emit(0 to false) }
 
+    private val duplicateMatches = smartDuplicateDetector
+        .observeMatchesForManga(mangaAndChapters.map { it.manga }, includeReadNonLibrary = true)
+        .catch { logcat(LogPriority.ERROR, it) { "Failed to check duplicate manga" } }
+        .onStart { emit(emptyList()) }
+
     val state: StateFlow<State> = combine(
         mangaAndChapters,
         scanlators,
         trackers,
-        combine(selectedChapterIds, queuedDownloadStates.pausedWhileUnsubscribed(), ::Pair),
+        combine(selectedChapterIds, queuedDownloadStates.pausedWhileUnsubscribed(), duplicateMatches, ::Triple),
         combine(dialog, isRefreshingData, basePreferences.downloadedOnly.changes(), ::Triple),
     ) {
             mangaAndChapters,
             (availableScanlators, excludedScanlators),
             (trackingCount, hasLoggedInTrackers),
-            (selectedIds, downloads),
+            (selectedIds, downloads, duplicates),
             (dialog, isRefreshingData, downloadedOnly),
         ->
         State.Success(
@@ -291,6 +300,7 @@ class MangaViewModel(
             dialog = dialog,
             hideMissingChapters = hideMissingChapters,
             downloadedOnly = downloadedOnly,
+            duplicateMatches = duplicates,
         )
     }
         // Composition would otherwise build these on first read, on the main thread, for every new state
@@ -430,7 +440,12 @@ class MangaViewModel(
                 // Add to library
                 // First, check if duplicate exists if callback is provided
                 if (checkDuplicate) {
-                    val duplicates = getDuplicateLibraryManga(manga)
+                    val smartDuplicates = smartDuplicateDetector.findDuplicateLibraryManga(
+                        target = manga,
+                        includeReadNonLibrary = false,
+                    ).map { it.toMangaWithChapterCount() }
+                    val sqlDuplicates = getDuplicateLibraryManga(manga)
+                    val duplicates = (smartDuplicates + sqlDuplicates).distinctBy { it.manga.id }
 
                     if (duplicates.isNotEmpty()) {
                         dialog.value = Dialog.DuplicateManga(manga, duplicates)
@@ -1089,6 +1104,14 @@ class MangaViewModel(
         dialog.value = Dialog.Migrate(target = manga, current = duplicate)
     }
 
+    fun showDuplicateMatchesDialog() {
+        val current = successState ?: return
+        val duplicates = current.duplicateMatches.map { it.toMangaWithChapterCount() }
+        if (duplicates.isNotEmpty()) {
+            dialog.value = Dialog.DuplicateManga(current.manga, duplicates)
+        }
+    }
+
     fun setExcludedScanlators(excludedScanlators: Set<String>) {
         viewModelScope.launch {
             setExcludedScanlators.await(mangaId, excludedScanlators)
@@ -1121,6 +1144,7 @@ class MangaViewModel(
             val dialog: Dialog? = null,
             val hideMissingChapters: Boolean = false,
             val downloadedOnly: Boolean = false,
+            val duplicateMatches: List<SmartDuplicateMatch> = emptyList(),
         ) : State {
             val processedChapters by lazy {
                 chapters.applyFilters(manga).toList()

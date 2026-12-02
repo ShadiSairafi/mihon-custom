@@ -45,6 +45,7 @@ data object UpcomingRoute : NavKey
 data class BrowseSourceRoute(
     val sourceId: Long,
     val listingQuery: String?,
+    val genre: String? = null,
 ) : NavKey
 
 @Serializable

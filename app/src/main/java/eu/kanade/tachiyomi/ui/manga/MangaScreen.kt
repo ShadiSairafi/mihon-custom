@@ -150,6 +150,11 @@ fun MangaScreen(
             }
         },
         onTagSearch = { performGenreSearch(navigator, resultEventBus, it, viewModel.source!!) },
+        onTagLibrarySearch = { query: String ->
+            performSearch(navigator, resultEventBus, query, global = false)
+        }.takeIf { navigator.previous is HomeRoute },
+        onOpenDuplicateManga = { duplicateId -> navigator.push(MangaRoute(duplicateId)) },
+        onShowAllDuplicates = viewModel::showDuplicateMatchesDialog,
         onFilterButtonClicked = viewModel::showSettingsDialog,
         onRefresh = viewModel::fetchAllFromSource,
         onContinueReading = { continueReading(context, viewModel.getNextUnreadChapter()) },
@@ -369,9 +374,12 @@ private fun performGenreSearch(
     genreName: String,
     source: Source,
 ) {
-    if (navigator.previous is BrowseSourceRoute && source is HttpSource) {
+    val previousBrowse = navigator.previous as? BrowseSourceRoute
+    if (previousBrowse != null && previousBrowse.sourceId == source.id && !source.isLocalOrStub()) {
         navigator.pop()
         resultEventBus.sendResult(BrowseSearchEvent(genreName, genre = true))
+    } else if (!source.isLocalOrStub()) {
+        navigator.push(BrowseSourceRoute(sourceId = source.id, listingQuery = null, genre = genreName))
     } else {
         performSearch(navigator, resultEventBus, genreName, global = false)
     }

@@ -9,12 +9,14 @@ import eu.kanade.tachiyomi.data.track.kitsu.dto.KitsuUser
 import eu.kanade.tachiyomi.data.track.model.TrackSearch
 import eu.kanade.tachiyomi.network.HttpException
 import eu.kanade.tachiyomi.network.POST
-import eu.kanade.tachiyomi.network.awaitSuccess
+import eu.kanade.tachiyomi.network.await
 import eu.kanade.tachiyomi.network.dataOrElse
 import eu.kanade.tachiyomi.network.parseAs
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import mihon.graphql.kitsu.KitsuAddLibMangaMutation
 import mihon.graphql.kitsu.KitsuDeleteLibEntryMutation
 import mihon.graphql.kitsu.KitsuFindLibMangaQuery
@@ -28,6 +30,7 @@ import okhttp3.FormBody
 import okhttp3.OkHttpClient
 import okhttp3.RequestBody
 import tachiyomi.core.common.util.system.logcat
+import java.io.IOException
 import kotlin.time.Instant
 import tachiyomi.domain.track.model.Track as DomainTrack
 
@@ -66,12 +69,17 @@ class KitsuApi(
                 errorLog = "Kitsu: Failed to add manga",
                 default = { null },
             ) {
-                it.libraryEntry.create?.libraryEntry?.id?.let { libraryId ->
+                val createPayload = it.libraryEntry.create
+                val payloadErrors = createPayload?.errors?.mapNotNull { err -> err.message }
+                if (!payloadErrors.isNullOrEmpty()) {
+                    throw IOException("Kitsu: ${payloadErrors.joinToString("; ")}")
+                }
+                createPayload?.libraryEntry?.id?.let { libraryId ->
                     track.library_id = libraryId.toLong()
                     track
                 }
             }
-            ?: throw Exception("Failed to add manga")
+            ?: throw Exception("Kitsu: Failed to add manga")
     }
 
     suspend fun updateLibManga(track: Track): Track {
@@ -102,14 +110,29 @@ class KitsuApi(
             .dataOrElse(
                 errorLog = "Kitsu: Failed to update manga",
                 default = { null },
+                onException = { e ->
+                    val body = e.body?.use { it.readUtf8() }
+                    if (
+                        e.statusCode == 500 &&
+                        body?.contains("Couldn't find LibraryEntry with 'id'=") == true
+                    ) {
+                        throw KitsuLibraryEntryNotFoundException()
+                    }
+                    throw HttpException(e.statusCode).apply { stackTrace = e.stackTrace }
+                },
             ) {
-                it.libraryEntry.update?.libraryEntry?.id?.let { libraryId ->
-                    logcat { "Kitsu: Updated library entry $libraryId" }
-                    track.library_id = libraryId.toLong()
+                val updatePayload = it.libraryEntry.update
+                val payloadErrors = updatePayload?.errors?.mapNotNull { err -> err.message }
+                if (!payloadErrors.isNullOrEmpty()) {
+                    throw IOException("Kitsu: ${payloadErrors.joinToString("; ")}")
+                }
+                updatePayload?.libraryEntry?.id?.let { updatedId ->
+                    logcat { "Kitsu: Updated library entry $updatedId" }
+                    track.library_id = updatedId.toLong()
                     track
                 }
             }
-            ?: throw Exception("Failed to update manga")
+            ?: throw Exception("Kitsu: Failed to update manga")
     }
 
     suspend fun removeLibManga(track: DomainTrack) {
@@ -183,16 +206,30 @@ class KitsuApi(
     suspend fun login(username: String, password: String): KitsuOAuth {
         return withContext(Dispatchers.IO) {
             val formBody: RequestBody = FormBody.Builder()
-                .add("username", username)
+                .add("username", username.trim())
                 .add("password", password)
                 .add("grant_type", "password")
                 .add("client_id", CLIENT_ID)
                 .add("client_secret", CLIENT_SECRET)
                 .build()
+            val response = client.newCall(POST(LOGIN_URL, body = formBody)).await()
+            if (!response.isSuccessful) {
+                val code = response.code
+                val errorBody = response.use { it.body.string() }
+                val detail = runCatching {
+                    val obj = json.parseToJsonElement(errorBody).jsonObject
+                    obj["error_description"]?.jsonPrimitive?.content
+                        ?: obj["error"]?.jsonPrimitive?.content
+                }.getOrNull()
+                val msg = if (!detail.isNullOrBlank()) {
+                    "Kitsu login failed ($code): $detail"
+                } else {
+                    "Kitsu login failed (HTTP $code)"
+                }
+                throw IOException(msg)
+            }
             with(json) {
-                client.newCall(POST(LOGIN_URL, body = formBody))
-                    .awaitSuccess()
-                    .parseAs()
+                response.parseAs()
             }
         }
     }
@@ -271,3 +308,5 @@ class KitsuApi(
         )
     }
 }
+
+class KitsuLibraryEntryNotFoundException : IOException("Kitsu: Library entry not found")

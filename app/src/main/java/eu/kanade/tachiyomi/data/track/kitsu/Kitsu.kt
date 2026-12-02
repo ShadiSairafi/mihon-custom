@@ -11,6 +11,8 @@ import eu.kanade.tachiyomi.data.track.DeletableTracker
 import eu.kanade.tachiyomi.data.track.TrackerDependencies
 import eu.kanade.tachiyomi.data.track.kitsu.dto.KitsuOAuth
 import eu.kanade.tachiyomi.data.track.model.TrackSearch
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.combine
 import kotlinx.serialization.json.Json
 import logcat.LogPriority
 import tachiyomi.core.common.util.system.logcat
@@ -72,6 +74,18 @@ class Kitsu(
     override val supportsReadingDates: Boolean = true
 
     override val supportsPrivateTracking: Boolean = true
+
+    override val isLoggedIn: Boolean
+        get() = super.isLoggedIn && !getIfAuthExpired()
+
+    override val isLoggedInFlow: Flow<Boolean> by lazy {
+        combine(
+            super.isLoggedInFlow,
+            trackPreferences.trackAuthExpired(this).changes(),
+        ) { loggedIn, expired ->
+            loggedIn && !expired
+        }
+    }
 
     private val interceptor by lazy { KitsuInterceptor(this, json) }
 
@@ -144,7 +158,24 @@ class Kitsu(
             }
         }
 
-        return api.updateLibManga(track)
+        val updated = if (track.library_id == null) {
+            val remoteTrack = api.findLibManga(track)
+            if (remoteTrack?.library_id != null) {
+                track.library_id = remoteTrack.library_id
+                api.updateLibManga(track)
+            } else {
+                api.addLibManga(track)
+            }
+        } else {
+            try {
+                api.updateLibManga(track)
+            } catch (_: KitsuLibraryEntryNotFoundException) {
+                track.library_id = null
+                api.addLibManga(track)
+            }
+        }
+
+        return updated
     }
 
     override suspend fun delete(track: DomainTrack) {
@@ -183,24 +214,27 @@ class Kitsu(
     override suspend fun refresh(track: Track): Track {
         val remoteTrack = api.findLibManga(track) ?: throw Exception("Could not find manga")
         track.copyPersonalFrom(remoteTrack)
+        track.library_id = remoteTrack.library_id
         track.total_chapters = remoteTrack.total_chapters
         return track
     }
 
     override suspend fun login(username: String, password: String) {
-        val token = api.login(username, password)
+        val trimmedUsername = username.trim()
+        val token = api.login(trimmedUsername, password)
+        clearAuthExpired()
         interceptor.newAuth(token)
         val currentUser = api.getCurrentUser()
 
         val ratingSystem = currentUser.ratingSystem
         if (ratingSystem.lowercase() in listOf(RATING_SIMPLE, RATING_REGULAR, RATING_ADVANCED)) {
-            scorePreference.set(ratingSystem)
+            scorePreference.set(ratingSystem.lowercase())
         } else {
             logcat(LogPriority.ERROR) { "Unsupported Kitsu score type: $ratingSystem" }
             scorePreference.set(RATING_ADVANCED)
         }
         saveDisplayUsername(currentUser.name)
-        saveCredentials(username, currentUser.id)
+        saveCredentials(trimmedUsername, currentUser.id)
     }
 
     override suspend fun updateUserConfig() {
@@ -218,16 +252,40 @@ class Kitsu(
 
     override fun logout() {
         super.logout()
+        trackPreferences.trackToken(this).delete()
+        trackPreferences.trackAuthExpired(this).delete()
         interceptor.newAuth(null)
     }
 
+    fun getIfAuthExpired(): Boolean {
+        return trackPreferences.trackAuthExpired(this).get()
+    }
+
+    fun setAuthExpired() {
+        trackPreferences.trackAuthExpired(this).set(true)
+        // Clear stored user-id password slot so UI flips to logged-out and lets the user
+        // immediately re-authenticate without having to manually log out first, while keeping email prefilled.
+        trackPreferences.trackPassword(this).set("")
+        trackPreferences.trackToken(this).delete()
+    }
+
+    fun clearAuthExpired() {
+        trackPreferences.trackAuthExpired(this).set(false)
+    }
+
     fun saveToken(oauth: KitsuOAuth?) {
-        trackPreferences.trackToken(this).set(json.encodeToString(oauth))
+        if (oauth == null) {
+            trackPreferences.trackToken(this).delete()
+        } else {
+            trackPreferences.trackToken(this).set(json.encodeToString(oauth))
+        }
     }
 
     fun restoreToken(): KitsuOAuth? {
+        val raw = trackPreferences.trackToken(this).get()
+        if (raw.isBlank() || raw == "null") return null
         return try {
-            json.decodeFromString<KitsuOAuth>(trackPreferences.trackToken(this).get())
+            json.decodeFromString<KitsuOAuth>(raw)
         } catch (_: Exception) {
             null
         }

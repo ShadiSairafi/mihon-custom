@@ -24,6 +24,7 @@ import tachiyomi.domain.manga.model.Manga
 import tachiyomi.domain.manga.model.MangaRemoteUpdate
 import tachiyomi.domain.manga.model.MangaUpdate
 import tachiyomi.domain.manga.model.MangaWithChapterCount
+import tachiyomi.domain.manga.model.MangaWithReadCount
 import tachiyomi.domain.manga.repository.MangaRepository
 import kotlin.time.Clock
 
@@ -92,6 +93,18 @@ class MangaRepositoryImpl(
         return database.mangaQueries
             .getDuplicateLibraryManga(id, title, MangaMapper::mapMangaWithChapterCount)
             .awaitAsList()
+    }
+
+    override suspend fun getLibraryAndReadMangaWithCounts(): List<MangaWithReadCount> {
+        return database.mangaQueries
+            .getLibraryAndReadMangaWithCounts(MangaMapper::mapMangaWithReadCount)
+            .awaitAsList()
+    }
+
+    override fun getLibraryAndReadMangaWithCountsAsFlow(): Flow<List<MangaWithReadCount>> {
+        return database.mangaQueries
+            .getLibraryAndReadMangaWithCounts(MangaMapper::mapMangaWithReadCount)
+            .subscribeToList()
     }
 
     override suspend fun getUpcomingManga(

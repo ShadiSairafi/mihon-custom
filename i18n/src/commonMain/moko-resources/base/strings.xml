@@ -1101,4 +1101,32 @@
     <string name="donationCampaign.paragraph3">Regardless, Mihon will continue to be maintained by me and the volunteers, and it will stay open source.</string>
     <string name="donationCampaign.contactPlatform">Discord</string>
     <string name="donationCampaign.dismiss">Dismiss</string>
+
+    <string name="genre_filter_not_found">No "%1$s" genre filter available in %2$s</string>
+    <string name="genre_active_chip">Genre: %1$s</string>
+    <string name="action_search_in_source">Search in %1$s</string>
+    <string name="action_search_in_library">Search in library</string>
+    <string name="filter_search_placeholder">Filter genres &amp; options…</string>
+
+    <string name="pref_duplicate_online_lookup">Cross-reference alternate titles online</string>
+    <string name="pref_duplicate_online_lookup_summary">Use AniList and MangaDex to detect saved or previously read titles under different names across sources</string>
+    <string name="duplicate_notice_in_library">Already in your library</string>
+    <string name="duplicate_notice_previously_read">Previously read</string>
+    <string name="duplicate_notice_more_matches">+%1$d more</string>
+    <string name="duplicate_notice_open">Open</string>
+    <string name="duplicate_notice_chapters_read">%1$d/%2$d read</string>
+    <string name="duplicate_notice_chapters_total">%1$d ch.</string>
+    <string name="duplicate_reason_tracker">Tracked</string>
+    <string name="duplicate_reason_exact_title">Same title</string>
+    <string name="duplicate_reason_alt_title">Alt title</string>
+    <string name="duplicate_reason_fuzzy_title">Similar title</string>
+    <string name="duplicate_reason_cover">Same cover</string>
+    <string name="duplicate_reason_synopsis">Similar synopsis</string>
+
+    <string name="kitsu_auto_link_title">Auto-link library to Kitsu</string>
+    <string name="kitsu_auto_link_summary">Match untracked library titles on Kitsu (including alternate titles) and sync reading progress</string>
+    <string name="kitsu_auto_link_running">Linking %1$d/%2$d (%3$d linked) — %4$s</string>
+    <string name="kitsu_auto_link_login_required">Log in to Kitsu first to auto-link your library</string>
+    <string name="kitsu_auto_link_done">Kitsu auto-link complete: %1$d linked, %2$d already tracked, %3$d unmatched</string>
+    <string name="kitsu_auto_link_cancelled">Kitsu auto-link cancelled (%1$d linked so far)</string>
 </resources>

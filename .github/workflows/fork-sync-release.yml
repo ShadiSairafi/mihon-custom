@@ -1,0 +1,195 @@
+name: Upstream Sync & Auto-Release
+
+on:
+  schedule:
+    # Check upstream mihonapp/mihon daily at 06:00 UTC
+    - cron: '0 6 * * *'
+  workflow_dispatch:
+    inputs:
+      force_release:
+        description: 'Build and publish a release even if already synced with latest upstream tag'
+        type: boolean
+        default: false
+      release_tag_override:
+        description: 'Optional custom tag name (e.g. v0.21.3.1) when force_release is true'
+        type: string
+        default: ''
+
+concurrency:
+  group: fork-sync-release
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  issues: write
+
+jobs:
+  sync_and_release:
+    name: Sync Upstream & Release APK
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout fork
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Check latest upstream mihonapp/mihon release
+        id: check
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          UPSTREAM_JSON=$(gh api repos/mihonapp/mihon/releases/latest)
+          UPSTREAM_TAG=$(echo "$UPSTREAM_JSON" | jq -r '.tag_name')
+          echo "upstream_tag=$UPSTREAM_TAG" >> "$GITHUB_OUTPUT"
+          echo "Latest upstream tag: $UPSTREAM_TAG"
+
+          echo "$UPSTREAM_JSON" | jq -r '.body // ""' > "${{ runner.temp }}/upstream_notes.md"
+
+          LATEST_FORK_TAG=$(gh api "repos/${{ github.repository }}/releases/latest" --jq '.tag_name' 2>/dev/null || echo "")
+          echo "latest_fork_tag=$LATEST_FORK_TAG" >> "$GITHUB_OUTPUT"
+          echo "Latest fork release tag: ${LATEST_FORK_TAG:-<none>}"
+
+          git remote add upstream https://github.com/mihonapp/mihon.git || git remote set-url upstream https://github.com/mihonapp/mihon.git
+          git fetch upstream --tags
+
+          ALREADY_MERGED=false
+          if git merge-base --is-ancestor "refs/tags/$UPSTREAM_TAG" HEAD; then
+            ALREADY_MERGED=true
+          fi
+          echo "already_merged=$ALREADY_MERGED" >> "$GITHUB_OUTPUT"
+
+          FORCE="${{ inputs.force_release || 'false' }}"
+          OVERRIDE="${{ inputs.release_tag_override || '' }}"
+
+          if [ "$ALREADY_MERGED" = "false" ]; then
+            echo "should_merge=true" >> "$GITHUB_OUTPUT"
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+            echo "target_tag=${OVERRIDE:-$UPSTREAM_TAG}" >> "$GITHUB_OUTPUT"
+          elif [ "$FORCE" = "true" ] || [ -z "$LATEST_FORK_TAG" ]; then
+            echo "should_merge=false" >> "$GITHUB_OUTPUT"
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+            echo "target_tag=${OVERRIDE:-$UPSTREAM_TAG}" >> "$GITHUB_OUTPUT"
+          else
+            echo "should_merge=false" >> "$GITHUB_OUTPUT"
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+            echo "target_tag=$UPSTREAM_TAG" >> "$GITHUB_OUTPUT"
+            echo "Already synced and released for $UPSTREAM_TAG. Nothing to do."
+          fi
+
+      - name: Merge upstream release tag
+        id: merge
+        if: steps.check.outputs.should_merge == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          UPSTREAM_TAG: ${{ steps.check.outputs.upstream_tag }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          if git merge --no-edit "refs/tags/$UPSTREAM_TAG"; then
+            echo "merge_status=clean" >> "$GITHUB_OUTPUT"
+            git push origin HEAD:main
+          else
+            CONFLICTS=$(git diff --name-only --diff-filter=U || true)
+            git merge --abort || true
+            echo "merge_status=conflict" >> "$GITHUB_OUTPUT"
+
+            ISSUE_TITLE="Upstream sync conflict: Mihon $UPSTREAM_TAG"
+            EXISTING=$(gh issue list --repo "${{ github.repository }}" --state open --search "$ISSUE_TITLE in:title" --json number --jq '.[0].number // ""')
+            {
+              echo "Automated merge of upstream \`mihonapp/mihon\` tag **$UPSTREAM_TAG** hit merge conflicts in:"
+              echo ""
+              echo '```'
+              echo "$CONFLICTS"
+              echo '```'
+              echo ""
+              echo "To resolve locally:"
+              echo '```bash'
+              echo "git fetch upstream --tags"
+              echo "git merge $UPSTREAM_TAG"
+              echo "# resolve conflicts, then:"
+              echo "git commit && git push origin main"
+              echo '```'
+              echo "Then re-run the **Upstream Sync & Auto-Release** workflow with \`force_release: true\`."
+            } > "${{ runner.temp }}/conflict_body.md"
+            if [ -z "$EXISTING" ]; then
+              gh issue create --repo "${{ github.repository }}" --title "$ISSUE_TITLE" --body-file "${{ runner.temp }}/conflict_body.md"
+            else
+              gh issue comment "$EXISTING" --repo "${{ github.repository }}" --body-file "${{ runner.temp }}/conflict_body.md"
+            fi
+            exit 1
+          fi
+
+      - name: Set up JDK
+        if: steps.check.outputs.should_build == 'true'
+        uses: actions/setup-java@v4
+        with:
+          java-version-file: .github/.java-version
+          distribution: temurin
+
+      - name: Set up Gradle
+        if: steps.check.outputs.should_build == 'true'
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Run unit tests
+        if: steps.check.outputs.should_build == 'true'
+        run: ./gradlew :app:testDebugUnitTest -Penable-updater=true -Pinclude-telemetry=false --no-daemon
+
+      - name: Decode signing keystore
+        if: steps.check.outputs.should_build == 'true'
+        env:
+          SIGNING_KEY: ${{ secrets.SIGNING_KEY }}
+        run: echo "$SIGNING_KEY" | base64 -d > "${{ runner.temp }}/fork.keystore"
+
+      - name: Build signed fork APK
+        if: steps.check.outputs.should_build == 'true'
+        env:
+          MIHON_GITHUB_RELEASE: true
+          storeFile: ${{ runner.temp }}/fork.keystore
+          storePassword: ${{ secrets.KEY_STORE_PASSWORD }}
+          keyAlias: ${{ secrets.ALIAS }}
+          keyPassword: ${{ secrets.KEY_PASSWORD }}
+        run: ./gradlew :app:assembleDebug -Penable-updater=true -Pinclude-telemetry=false --no-daemon
+
+      - name: Publish GitHub Release
+        if: steps.check.outputs.should_build == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TARGET_TAG: ${{ steps.check.outputs.target_tag }}
+          UPSTREAM_TAG: ${{ steps.check.outputs.upstream_tag }}
+        run: |
+          set -euo pipefail
+
+          ARM64_APK="mihon-custom-arm64-v8a-${TARGET_TAG}.apk"
+          UNIV_APK="mihon-custom-${TARGET_TAG}.apk"
+
+          cp app/build/outputs/apk/debug/app-arm64-v8a-debug.apk "$ARM64_APK"
+          cp app/build/outputs/apk/debug/app-universal-debug.apk "$UNIV_APK"
+
+          {
+            echo "Custom Mihon build synced with upstream **mihonapp/mihon ${UPSTREAM_TAG}**."
+            echo ""
+            echo "### Included Custom Upgrades"
+            echo '- Kitsu tracker OAuth/GraphQL `401` fix + one-tap **Auto-link library to Kitsu**'
+            echo '- Smart extension genre filter matching, active genre chips, live search suggestions & Filter sheet search'
+            echo '- Cross-source duplicate & alternate-title detection (local HashMap + cover perceptual hash + AniList/MangaDex) with Material 3 notice pill'
+            echo ""
+            echo "---"
+            echo "### Upstream ${UPSTREAM_TAG} Notes"
+            cat "${{ runner.temp }}/upstream_notes.md"
+          } > "${{ runner.temp }}/release_notes.md"
+
+          if gh release view "$TARGET_TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "$TARGET_TAG" "$ARM64_APK" "$UNIV_APK" --repo "${{ github.repository }}" --clobber
+            gh release edit "$TARGET_TAG" --repo "${{ github.repository }}" --notes-file "${{ runner.temp }}/release_notes.md"
+          else
+            gh release create "$TARGET_TAG" "$ARM64_APK" "$UNIV_APK" \
+              --repo "${{ github.repository }}" \
+              --title "Mihon Custom ${TARGET_TAG}" \
+              --notes-file "${{ runner.temp }}/release_notes.md"
+          fi

@@ -224,6 +224,11 @@ class LibraryPreferences(
         false,
     )
 
+    val duplicateDetectionOnlineLookup: Preference<Boolean> = preferenceStore.getBoolean(
+        "pref_duplicate_detection_online_lookup",
+        true,
+    )
+
     // endregion
 
     enum class ChapterSwipeAction {

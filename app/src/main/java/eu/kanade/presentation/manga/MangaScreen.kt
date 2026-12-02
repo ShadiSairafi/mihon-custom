@@ -1,7 +1,12 @@
 package eu.kanade.presentation.manga
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -48,6 +53,7 @@ import androidx.compose.ui.util.fastMap
 import eu.kanade.presentation.components.relativeDateText
 import eu.kanade.presentation.manga.components.ChapterDownloadAction
 import eu.kanade.presentation.manga.components.ChapterHeader
+import eu.kanade.presentation.manga.components.DuplicateNoticePill
 import eu.kanade.presentation.manga.components.ExpandableMangaDescription
 import eu.kanade.presentation.manga.components.MangaActionRow
 import eu.kanade.presentation.manga.components.MangaBottomActionMenu
@@ -96,6 +102,11 @@ fun MangaScreen(
 
     // For tags menu
     onTagSearch: (String) -> Unit,
+    onTagLibrarySearch: ((String) -> Unit)? = null,
+
+    // For duplicate notice pill
+    onOpenDuplicateManga: (Long) -> Unit,
+    onShowAllDuplicates: () -> Unit,
 
     onFilterButtonClicked: () -> Unit,
     onRefresh: () -> Unit,
@@ -150,7 +161,10 @@ fun MangaScreen(
             onWebViewLongClicked = onWebViewLongClicked,
             onTrackingClicked = onTrackingClicked,
             onTagSearch = onTagSearch,
+            onTagLibrarySearch = onTagLibrarySearch,
             onCopyTagToClipboard = onCopyTagToClipboard,
+            onOpenDuplicateManga = onOpenDuplicateManga,
+            onShowAllDuplicates = onShowAllDuplicates,
             onFilterClicked = onFilterButtonClicked,
             onRefresh = onRefresh,
             onContinueReading = onContinueReading,
@@ -187,7 +201,10 @@ fun MangaScreen(
             onWebViewLongClicked = onWebViewLongClicked,
             onTrackingClicked = onTrackingClicked,
             onTagSearch = onTagSearch,
+            onTagLibrarySearch = onTagLibrarySearch,
             onCopyTagToClipboard = onCopyTagToClipboard,
+            onOpenDuplicateManga = onOpenDuplicateManga,
+            onShowAllDuplicates = onShowAllDuplicates,
             onFilterButtonClicked = onFilterButtonClicked,
             onRefresh = onRefresh,
             onContinueReading = onContinueReading,
@@ -229,7 +246,12 @@ private fun MangaScreenSmallImpl(
 
     // For tags menu
     onTagSearch: (String) -> Unit,
+    onTagLibrarySearch: ((String) -> Unit)?,
     onCopyTagToClipboard: (tag: String) -> Unit,
+
+    // For duplicate notice pill
+    onOpenDuplicateManga: (Long) -> Unit,
+    onShowAllDuplicates: () -> Unit,
 
     onFilterClicked: () -> Unit,
     onRefresh: () -> Unit,
@@ -400,6 +422,23 @@ private fun MangaScreenSmallImpl(
                     }
 
                     item(
+                        key = MangaScreenItem.DUPLICATE_NOTICE,
+                        contentType = MangaScreenItem.DUPLICATE_NOTICE,
+                    ) {
+                        AnimatedVisibility(
+                            visible = !state.manga.favorite && state.duplicateMatches.isNotEmpty(),
+                            enter = fadeIn() + expandVertically(),
+                            exit = fadeOut() + shrinkVertically(),
+                        ) {
+                            DuplicateNoticePill(
+                                matches = state.duplicateMatches,
+                                onOpenManga = onOpenDuplicateManga,
+                                onShowAllMatches = onShowAllDuplicates,
+                            )
+                        }
+                    }
+
+                    item(
                         key = MangaScreenItem.DESCRIPTION_WITH_TAG,
                         contentType = MangaScreenItem.DESCRIPTION_WITH_TAG,
                     ) {
@@ -408,7 +447,9 @@ private fun MangaScreenSmallImpl(
                             description = state.manga.description,
                             tagsProvider = { state.manga.genre },
                             notes = state.manga.notes,
+                            sourceName = state.sourceName,
                             onTagSearch = onTagSearch,
+                            onTagLibrarySearch = onTagLibrarySearch,
                             onCopyTagToClipboard = onCopyTagToClipboard,
                             onEditNotes = onEditNotesClicked,
                         )
@@ -462,7 +503,12 @@ fun MangaScreenLargeImpl(
 
     // For tags menu
     onTagSearch: (String) -> Unit,
+    onTagLibrarySearch: ((String) -> Unit)?,
     onCopyTagToClipboard: (tag: String) -> Unit,
+
+    // For duplicate notice pill
+    onOpenDuplicateManga: (Long) -> Unit,
+    onShowAllDuplicates: () -> Unit,
 
     onFilterButtonClicked: () -> Unit,
     onRefresh: () -> Unit,
@@ -616,12 +662,25 @@ fun MangaScreenLargeImpl(
                             onEditIntervalClicked = onEditIntervalClicked,
                             onEditCategory = onEditCategoryClicked,
                         )
+                        AnimatedVisibility(
+                            visible = !state.manga.favorite && state.duplicateMatches.isNotEmpty(),
+                            enter = fadeIn() + expandVertically(),
+                            exit = fadeOut() + shrinkVertically(),
+                        ) {
+                            DuplicateNoticePill(
+                                matches = state.duplicateMatches,
+                                onOpenManga = onOpenDuplicateManga,
+                                onShowAllMatches = onShowAllDuplicates,
+                            )
+                        }
                         ExpandableMangaDescription(
                             defaultExpandState = true,
                             description = state.manga.description,
                             tagsProvider = { state.manga.genre },
                             notes = state.manga.notes,
+                            sourceName = state.sourceName,
                             onTagSearch = onTagSearch,
+                            onTagLibrarySearch = onTagLibrarySearch,
                             onCopyTagToClipboard = onCopyTagToClipboard,
                             onEditNotes = onEditNotesClicked,
                         )

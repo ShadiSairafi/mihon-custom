@@ -5,6 +5,7 @@ import kotlinx.serialization.json.JsonObject
 import tachiyomi.domain.library.model.LibraryManga
 import tachiyomi.domain.manga.model.Manga
 import tachiyomi.domain.manga.model.MangaWithChapterCount
+import tachiyomi.domain.manga.model.MangaWithReadCount
 import kotlin.time.Instant
 
 object MangaMapper {
@@ -164,5 +165,57 @@ object MangaMapper {
             stateInitialized = stateInitialized,
         ),
         chapterCount = chapterCount,
+    )
+
+    fun mapMangaWithReadCount(
+        id: Long,
+        sourceId: Long,
+        remoteUrl: String,
+        remoteTitle: String,
+        remoteAuthor: String?,
+        remoteArtist: String?,
+        remoteDescription: String?,
+        remoteGenre: List<String>?,
+        remoteStatus: Long,
+        remoteCover: String?,
+        remoteUpdateStrategy: UpdateStrategy,
+        remoteMemo: JsonObject,
+        userFavoriteAt: Instant?,
+        userNotes: String,
+        userReaderFlags: Long,
+        userChapterFlags: Long,
+        stateChapterLastUpdate: Instant?,
+        stateChapterNextUpdate: Instant?,
+        stateChapterFetchInterval: Long,
+        stateCoverLastModified: Instant?,
+        stateInitialized: Boolean,
+        chapterCount: Long,
+        readCount: Long,
+    ): MangaWithReadCount = MangaWithReadCount(
+        manga = mapManga(
+            id = id,
+            sourceId = sourceId,
+            remoteUrl = remoteUrl,
+            remoteTitle = remoteTitle,
+            remoteAuthor = remoteAuthor,
+            remoteArtist = remoteArtist,
+            remoteDescription = remoteDescription,
+            remoteGenre = remoteGenre,
+            remoteStatus = remoteStatus,
+            remoteCover = remoteCover,
+            remoteUpdateStrategy = remoteUpdateStrategy,
+            remoteMemo = remoteMemo,
+            userFavoriteAt = userFavoriteAt,
+            userNotes = userNotes,
+            userReaderFlags = userReaderFlags,
+            userChapterFlags = userChapterFlags,
+            stateChapterLastUpdate = stateChapterLastUpdate,
+            stateChapterNextUpdate = stateChapterNextUpdate,
+            stateChapterFetchInterval = stateChapterFetchInterval,
+            stateCoverLastModified = stateCoverLastModified,
+            stateInitialized = stateInitialized,
+        ),
+        chapterCount = chapterCount,
+        readCount = readCount,
     )
 }

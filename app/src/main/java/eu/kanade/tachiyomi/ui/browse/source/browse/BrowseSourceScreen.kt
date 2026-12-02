@@ -4,17 +4,24 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.InputChip
+import androidx.compose.material3.InputChipDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.SuggestionChip
+import androidx.compose.material3.SuggestionChipDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -26,6 +33,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.navigation3.runtime.result.ResultEffect
@@ -38,6 +46,7 @@ import eu.kanade.presentation.category.components.ChangeCategoryDialog
 import eu.kanade.presentation.manga.DuplicateMangaDialog
 import eu.kanade.tachiyomi.source.online.HttpSource
 import eu.kanade.tachiyomi.ui.browse.source.browse.BrowseSourceViewModel.Listing
+import eu.kanade.tachiyomi.util.system.toast
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import mihon.core.navigation.CategoryRoute
@@ -48,6 +57,8 @@ import mihon.core.navigation.SourcePreferencesRoute
 import mihon.core.navigation.WebViewRoute
 import mihon.feature.migration.dialog.MigrateMangaDialog
 import mihon.icons.materialsymbols.MaterialSymbols
+import mihon.icons.materialsymbols.automirroredrounded.Label
+import mihon.icons.materialsymbols.rounded.Close
 import mihon.icons.materialsymbols.rounded.FilterList
 import mihon.icons.materialsymbols.rounded.Verified
 import mihon.icons.materialsymbols.roundedfilled.Favorite
@@ -65,12 +76,20 @@ import tachiyomi.source.local.LocalSource
 fun BrowseSourceScreen(
     sourceId: Long,
     listingQuery: String?,
+    initialGenre: String? = null,
 ) {
     val viewModel =
         assistedMetroViewModel<BrowseSourceViewModel, BrowseSourceViewModel.Factory> {
-            create(sourceId = sourceId, listingQuery = listingQuery)
+            create(sourceId = sourceId, listingQuery = listingQuery, initialGenre = initialGenre)
         }
     val state by viewModel.state.collectAsState()
+    val context = LocalContext.current
+
+    LaunchedEffect(viewModel) {
+        viewModel.toastEvents.collect { message ->
+            context.toast(message)
+        }
+    }
 
     val navigator = LocalNavigator.current
     val setAssistUrl = LocalAssistUrl.current
@@ -142,6 +161,29 @@ fun BrowseSourceScreen(
                         .padding(horizontal = MaterialTheme.padding.small),
                     horizontalArrangement = Arrangement.spacedBy(MaterialTheme.padding.small),
                 ) {
+                    state.activeGenre?.let { activeGenre ->
+                        InputChip(
+                            selected = true,
+                            onClick = viewModel::clearActiveGenre,
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = MaterialSymbols.AutoMirroredRounded.Label,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(InputChipDefaults.IconSize),
+                                )
+                            },
+                            trailingIcon = {
+                                Icon(
+                                    imageVector = MaterialSymbols.Rounded.Close,
+                                    contentDescription = stringResource(MR.strings.action_reset),
+                                    modifier = Modifier.size(InputChipDefaults.IconSize),
+                                )
+                            },
+                            label = {
+                                Text(text = stringResource(MR.strings.genre_active_chip, activeGenre))
+                            },
+                        )
+                    }
                     FilterChip(
                         selected = state.listing == Listing.Popular,
                         onClick = {
@@ -196,6 +238,30 @@ fun BrowseSourceScreen(
                                 Text(text = stringResource(MR.strings.action_filter))
                             },
                         )
+                    }
+                }
+
+                val suggestedGenres = remember(state.availableGenres, state.toolbarQuery) {
+                    GenreFilterMatcher.suggestGenres(state.availableGenres, state.toolbarQuery)
+                }
+                if (suggestedGenres.isNotEmpty()) {
+                    LazyRow(
+                        contentPadding = PaddingValues(horizontal = MaterialTheme.padding.small),
+                        horizontalArrangement = Arrangement.spacedBy(MaterialTheme.padding.extraSmall),
+                    ) {
+                        items(items = suggestedGenres, key = { it }) { genre ->
+                            SuggestionChip(
+                                onClick = { viewModel.searchGenre(genre) },
+                                icon = {
+                                    Icon(
+                                        imageVector = MaterialSymbols.AutoMirroredRounded.Label,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(SuggestionChipDefaults.IconSize),
+                                    )
+                                },
+                                label = { Text(text = genre) },
+                            )
+                        }
                     }
                 }
 

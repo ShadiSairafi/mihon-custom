@@ -1,5 +1,6 @@
 package eu.kanade.tachiyomi.ui.browse.source.browse
 
+import android.content.Context
 import android.content.res.Configuration
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.runtime.Immutable
@@ -21,6 +22,7 @@ import dev.zacsweers.metro.ContributesIntoMap
 import dev.zacsweers.metrox.viewmodel.ManualViewModelAssistedFactory
 import dev.zacsweers.metrox.viewmodel.ManualViewModelAssistedFactoryKey
 import eu.kanade.core.preference.asState
+import eu.kanade.domain.manga.duplicate.SmartDuplicateDetector
 import eu.kanade.domain.manga.interactor.UpdateManga
 import eu.kanade.domain.source.interactor.GetIncognitoState
 import eu.kanade.domain.source.service.SourcePreferences
@@ -31,10 +33,14 @@ import eu.kanade.tachiyomi.source.model.FilterList
 import eu.kanade.tachiyomi.util.removeCovers
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.WhileSubscribed
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.filter
@@ -44,6 +50,7 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import mihon.core.metro.AppCoroutineScope
+import tachiyomi.core.common.i18n.stringResource
 import tachiyomi.core.common.preference.CheckboxState
 import tachiyomi.core.common.preference.mapAsCheckboxState
 import tachiyomi.domain.category.interactor.GetCategories
@@ -58,21 +65,24 @@ import tachiyomi.domain.manga.model.MangaUpdate
 import tachiyomi.domain.manga.model.MangaWithChapterCount
 import tachiyomi.domain.source.interactor.GetRemoteManga
 import tachiyomi.domain.source.service.SourceManager
+import tachiyomi.i18n.MR
 import kotlin.time.Clock
 import kotlin.time.Duration.Companion.seconds
-import eu.kanade.tachiyomi.source.model.Filter as SourceModelFilter
 
 @AssistedInject
 class BrowseSourceViewModel(
     @Assisted private val sourceId: Long,
     @Assisted listingQuery: String?,
+    @Assisted private val initialGenre: String?,
     @AppCoroutineScope private val appScope: CoroutineScope,
+    private val context: Context,
     private val sourceManager: SourceManager,
     sourcePreferences: SourcePreferences,
     private val libraryPreferences: LibraryPreferences,
     private val coverCache: CoverCache,
     private val getRemoteManga: GetRemoteManga,
     private val getDuplicateLibraryManga: GetDuplicateLibraryManga,
+    private val smartDuplicateDetector: SmartDuplicateDetector,
     private val getCategories: GetCategories,
     private val setMangaCategories: SetMangaCategories,
     private val setMangaDefaultChapterFlags: SetMangaDefaultChapterFlags,
@@ -85,11 +95,14 @@ class BrowseSourceViewModel(
     val state: StateFlow<BrowseSourceViewModel.State>
         field = MutableStateFlow<BrowseSourceViewModel.State>(State(Listing.valueOf(listingQuery)))
 
+    private val _toastEvents = MutableSharedFlow<String>(extraBufferCapacity = 4)
+    val toastEvents: SharedFlow<String> = _toastEvents.asSharedFlow()
+
     @AssistedFactory
     @ManualViewModelAssistedFactoryKey
     @ContributesIntoMap(AppScope::class)
     interface Factory : ManualViewModelAssistedFactory {
-        fun create(sourceId: Long, listingQuery: String?): BrowseSourceViewModel
+        fun create(sourceId: Long, listingQuery: String?, initialGenre: String? = null): BrowseSourceViewModel
     }
 
     var displayMode by sourcePreferences.sourceDisplayMode.asState(viewModelScope)
@@ -99,6 +112,8 @@ class BrowseSourceViewModel(
     init {
         viewModelScope.launch(Dispatchers.IO) {
             val source = sourceManager.getOrStub(sourceId)
+            val initialFilters = source.getFilterList()
+            val availableGenres = GenreFilterMatcher.extractAvailableGenres(initialFilters)
 
             state.update {
                 var query: String? = null
@@ -106,15 +121,42 @@ class BrowseSourceViewModel(
 
                 if (listing is Listing.Search) {
                     query = listing.query
-                    listing = Listing.Search(query, source.getFilterList())
+                    listing = Listing.Search(query, initialFilters)
                 }
 
                 it.copy(
                     source = source,
                     listing = listing,
-                    filters = source.getFilterList(),
+                    filters = initialFilters,
+                    availableGenres = availableGenres,
                     toolbarQuery = query,
                 )
+            }
+
+            if (!initialGenre.isNullOrBlank()) {
+                applyGenreInternal(source, initialGenre)
+            } else if (GenreFilterMatcher.needsLazyReload(initialFilters)) {
+                // Quietly refresh lazy-loaded extension filters (e.g. Madara) so the filter sheet
+                // and search-bar genre suggestions populate automatically without needing "Reset".
+                viewModelScope.launch(Dispatchers.IO) {
+                    for (waitMs in longArrayOf(1200L, 1800L)) {
+                        delay(waitMs)
+                        val refreshed = source.getFilterList()
+                        val refreshedGenres = GenreFilterMatcher.extractAvailableGenres(refreshed)
+                        if (refreshedGenres.isNotEmpty() || !GenreFilterMatcher.needsLazyReload(refreshed)) {
+                            state.update { current ->
+                                // Only swap filters if the user hasn't opened the filter sheet or started a filtered search
+                                val canReplaceFilters = current.dialog !is Dialog.Filter &&
+                                    current.listing !is Listing.Search
+                                current.copy(
+                                    filters = if (canReplaceFilters) refreshed else current.filters,
+                                    availableGenres = refreshedGenres.ifEmpty { current.availableGenres },
+                                )
+                            }
+                            break
+                        }
+                    }
+                }
             }
 
             if (!getIncognitoState.await(source.id)) {
@@ -158,11 +200,36 @@ class BrowseSourceViewModel(
 
     fun resetFilters() {
         val source = source ?: return
-        state.update { it.copy(filters = source.getFilterList()) }
+        viewModelScope.launch(Dispatchers.IO) {
+            val freshFilters = source.getFilterList()
+            state.update {
+                it.copy(
+                    filters = freshFilters,
+                    availableGenres = GenreFilterMatcher.extractAvailableGenres(freshFilters),
+                    activeGenre = null,
+                )
+            }
+        }
+    }
+
+    fun clearActiveGenre() {
+        val source = source ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            val freshFilters = source.getFilterList()
+            state.update {
+                it.copy(
+                    filters = freshFilters,
+                    availableGenres = GenreFilterMatcher.extractAvailableGenres(freshFilters),
+                    activeGenre = null,
+                    listing = Listing.Popular,
+                    toolbarQuery = null,
+                )
+            }
+        }
     }
 
     fun setListing(listing: Listing) {
-        state.update { it.copy(listing = listing, toolbarQuery = null) }
+        state.update { it.copy(listing = listing, toolbarQuery = null, activeGenre = null) }
     }
 
     fun setFilters(filters: FilterList) {
@@ -174,6 +241,12 @@ class BrowseSourceViewModel(
     }
 
     fun search(query: String? = null, filters: FilterList? = null) {
+        val explicitGenre = GenreFilterMatcher.extractExplicitGenreQuery(query)
+        if (explicitGenre != null && filters == null) {
+            searchGenre(explicitGenre)
+            return
+        }
+
         val input = state.value.listing as? Listing.Search
             ?: Listing.Search(query = null, filters = source?.getFilterList() ?: FilterList())
 
@@ -184,50 +257,61 @@ class BrowseSourceViewModel(
                     filters = filters ?: input.filters,
                 ),
                 toolbarQuery = query ?: input.query,
+                activeGenre = if (filters != null) null else it.activeGenre,
             )
         }
     }
 
     fun searchGenre(genreName: String) {
-        val defaultFilters = source?.getFilterList() ?: return
-        var genreExists = false
+        val currentSource = source ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            applyGenreInternal(currentSource, genreName)
+        }
+    }
 
-        filter@ for (sourceFilter in defaultFilters) {
-            if (sourceFilter is SourceModelFilter.Group<*>) {
-                for (filter in sourceFilter.state) {
-                    if (filter is SourceModelFilter<*> && filter.name.equals(genreName, true)) {
-                        when (filter) {
-                            is SourceModelFilter.TriState -> filter.state = 1
-                            is SourceModelFilter.CheckBox -> filter.state = true
-                            else -> {}
-                        }
-                        genreExists = true
-                        break@filter
-                    }
-                }
-            } else if (sourceFilter is SourceModelFilter.Select<*>) {
-                val index = sourceFilter.values.filterIsInstance<String>()
-                    .indexOfFirst { it.equals(genreName, true) }
+    private suspend fun applyGenreInternal(currentSource: Source, genreName: String) {
+        var filters = currentSource.getFilterList()
+        var matchResult = GenreFilterMatcher.applyGenre(filters, genreName)
 
-                if (index != -1) {
-                    sourceFilter.state = index
-                    genreExists = true
+        // Many extensions (e.g. Madara/MangaThemesia) lazily populate their genre list in the
+        // background after the first getFilterList() call. Retry briefly before giving up.
+        if (matchResult is GenreMatchResult.NotFound && GenreFilterMatcher.needsLazyReload(filters)) {
+            val retryDelaysMs = longArrayOf(500L, 800L, 1000L)
+            for (waitMs in retryDelaysMs) {
+                delay(waitMs)
+                filters = currentSource.getFilterList()
+                matchResult = GenreFilterMatcher.applyGenre(filters, genreName)
+                if (matchResult is GenreMatchResult.Matched || !GenreFilterMatcher.needsLazyReload(filters)) {
                     break
                 }
             }
         }
 
-        state.update {
-            val listing = if (genreExists) {
-                Listing.Search(query = null, filters = defaultFilters)
-            } else {
-                Listing.Search(query = genreName, filters = defaultFilters)
+        val availableGenres = GenreFilterMatcher.extractAvailableGenres(filters)
+
+        when (val result = matchResult) {
+            is GenreMatchResult.Matched -> {
+                state.update {
+                    it.copy(
+                        filters = filters,
+                        availableGenres = availableGenres,
+                        activeGenre = result.matchedLabel,
+                        listing = Listing.Search(query = null, filters = filters),
+                        toolbarQuery = null,
+                    )
+                }
             }
-            it.copy(
-                filters = defaultFilters,
-                listing = listing,
-                toolbarQuery = listing.query,
-            )
+            GenreMatchResult.NotFound -> {
+                state.update {
+                    it.copy(
+                        filters = filters,
+                        availableGenres = availableGenres,
+                    )
+                }
+                _toastEvents.tryEmit(
+                    context.stringResource(MR.strings.genre_filter_not_found, genreName, currentSource.name),
+                )
+            }
         }
     }
 
@@ -299,7 +383,12 @@ class BrowseSourceViewModel(
     }
 
     suspend fun getDuplicateLibraryManga(manga: Manga): List<MangaWithChapterCount> {
-        return getDuplicateLibraryManga.invoke(manga)
+        val smart = smartDuplicateDetector.findDuplicateLibraryManga(
+            target = manga,
+            includeReadNonLibrary = false,
+        ).map { it.toMangaWithChapterCount() }
+        val sql = getDuplicateLibraryManga.invoke(manga)
+        return (smart + sql).distinctBy { it.manga.id }
     }
 
     private fun moveMangaToCategories(manga: Manga, vararg categories: Category) {
@@ -369,6 +458,8 @@ class BrowseSourceViewModel(
         val listing: Listing,
         val source: Source? = null,
         val filters: FilterList = FilterList(),
+        val availableGenres: List<String> = emptyList(),
+        val activeGenre: String? = null,
         val toolbarQuery: String? = null,
         val dialog: Dialog? = null,
     ) {

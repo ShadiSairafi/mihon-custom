@@ -258,6 +258,11 @@ data object SettingsLibraryScreen : SearchableSettings {
                     preference = libraryPreferences.hideMissingChapters,
                     title = stringResource(MR.strings.pref_hide_missing_chapter_indicators),
                 ),
+                Preference.PreferenceItem.SwitchPreference(
+                    preference = libraryPreferences.duplicateDetectionOnlineLookup,
+                    title = stringResource(MR.strings.pref_duplicate_online_lookup),
+                    subtitle = stringResource(MR.strings.pref_duplicate_online_lookup_summary),
+                ),
             ),
         )
     }
