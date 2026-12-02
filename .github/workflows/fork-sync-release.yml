@@ -80,7 +80,7 @@ jobs:
           # Upstream Mihon cuts v0.21.x releases on cherry-picked branches while main moves forward.
           # Always sync against upstream/main rather than older cherry-picked patch tags.
           git remote add upstream https://github.com/mihonapp/mihon.git || git remote set-url upstream https://github.com/mihonapp/mihon.git
-          git fetch upstream main --tags
+          git fetch --no-tags upstream main
 
           HAS_NEW_UPSTREAM_COMMITS=false
           if ! git merge-base --is-ancestor upstream/main HEAD; then
