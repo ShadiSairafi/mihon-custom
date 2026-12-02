@@ -210,7 +210,7 @@ jobs:
           storePassword: ${{ secrets.KEY_STORE_PASSWORD }}
           keyAlias: ${{ secrets.ALIAS }}
           keyPassword: ${{ secrets.KEY_PASSWORD }}
-        run: ./gradlew :app:assembleDebug -Penable-updater=true -Pinclude-telemetry=false --no-daemon
+        run: ./gradlew :app:assembleCustom -Penable-updater=true -Pinclude-telemetry=false --no-daemon
 
       - name: Publish GitHub Release
         if: steps.check.outputs.should_build == 'true'
@@ -224,16 +224,18 @@ jobs:
           ARM64_APK="mihon-custom-arm64-v8a-${TARGET_TAG}.apk"
           UNIV_APK="mihon-custom-${TARGET_TAG}.apk"
 
-          cp app/build/outputs/apk/debug/app-arm64-v8a-debug.apk "$ARM64_APK"
-          cp app/build/outputs/apk/debug/app-universal-debug.apk "$UNIV_APK"
+          cp app/build/outputs/apk/custom/app-arm64-v8a-custom.apk "$ARM64_APK"
+          cp app/build/outputs/apk/custom/app-universal-custom.apk "$UNIV_APK"
 
           {
             echo "Custom Mihon build synced with upstream **mihonapp/mihon ${UPSTREAM_TAG}**."
             echo ""
             echo "### Included Custom Upgrades"
-            echo '- Kitsu tracker OAuth/GraphQL `401` fix + one-tap **Auto-link library to Kitsu**'
+            echo '- Kitsu tracker OAuth/GraphQL `401` fix + rate-limit-resilient one-tap **Auto-link library to Kitsu**'
             echo '- Smart extension genre filter matching, active genre chips, live search suggestions & Filter sheet search'
             echo '- Cross-source duplicate & alternate-title detection (local HashMap + cover perceptual hash + AniList/MangaDex) with Material 3 notice pill'
+            echo '- Automatic self-healing for stale/broken library covers on CDN or domain migrations'
+            echo '- Full R8-minified + Baseline-Profile release optimization (keeping `app.mihon.dev` side-by-side)'
             echo ""
             echo "---"
             echo "### Upstream ${UPSTREAM_TAG} Notes"

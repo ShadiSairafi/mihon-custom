@@ -1,6 +1,7 @@
 package eu.kanade.tachiyomi.data.track.kitsu
 
 import android.content.Context
+import com.apollographql.apollo.exception.ApolloHttpException
 import dev.zacsweers.metro.AppScope
 import dev.zacsweers.metro.Inject
 import dev.zacsweers.metro.SingleIn
@@ -9,6 +10,7 @@ import eu.kanade.domain.manga.duplicate.TitleNormalizer
 import eu.kanade.domain.track.interactor.AddTracks
 import eu.kanade.tachiyomi.data.track.TrackerManager
 import eu.kanade.tachiyomi.data.track.model.TrackSearch
+import eu.kanade.tachiyomi.network.HttpException
 import eu.kanade.tachiyomi.util.system.toast
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -34,6 +36,9 @@ import tachiyomi.i18n.MR
  * Automatically searches Kitsu for all untracked manga/manhwa in the user's library
  * (falling back to description and AniList/MangaDex alternate titles when needed),
  * binds high-confidence matches, and syncs the user's current reading progress.
+ *
+ * Includes gentle pacing and automatic HTTP 429 exponential backoff so large libraries
+ * link reliably without tripping Kitsu's API rate limits.
  */
 @Inject
 @SingleIn(AppScope::class)
@@ -65,6 +70,8 @@ class KitsuLibraryAutoLinker(
 
     @Volatile
     private var activeJob: Job? = null
+
+    private var lastKitsuRequestAtMs: Long = 0L
 
     fun toggleStartOrCancel() {
         val existing = activeJob
@@ -115,20 +122,37 @@ class KitsuLibraryAutoLinker(
             val useOnlineAliases = libraryPreferences.duplicateDetectionOnlineLookup.get()
 
             toLink.forEachIndexed { index, manga ->
-                _state.value = State.Running(
-                    processed = index + 1,
-                    total = toLink.size,
-                    linked = linked,
-                    alreadyTracked = alreadyTracked,
-                    unmatched = unmatched,
-                    currentTitle = manga.title,
-                )
+                fun updateProgress(label: String = manga.title) {
+                    _state.value = State.Running(
+                        processed = index + 1,
+                        total = toLink.size,
+                        linked = linked,
+                        alreadyTracked = alreadyTracked,
+                        unmatched = unmatched,
+                        currentTitle = label,
+                    )
+                }
+
+                updateProgress()
 
                 try {
-                    val bestMatch = findBestKitsuMatch(kitsu, manga, useOnlineAliases)
+                    val bestMatch = findBestKitsuMatch(
+                        kitsu = kitsu,
+                        manga = manga,
+                        useOnlineAliases = useOnlineAliases,
+                        onRateLimitWait = { seconds ->
+                            updateProgress("${manga.title} (Kitsu rate limit, retrying in ${seconds}s)")
+                        },
+                    )
                     if (bestMatch != null) {
                         bestMatch.manga_id = manga.id
-                        addTracks.bind(kitsu, bestMatch, manga.id)
+                        withKitsuRateLimitRetry(
+                            onRateLimitWait = { seconds ->
+                                updateProgress("${manga.title} (Kitsu rate limit, retrying in ${seconds}s)")
+                            },
+                        ) {
+                            addTracks.bind(kitsu, bestMatch, manga.id)
+                        }
                         linked++
                     } else {
                         unmatched++
@@ -149,9 +173,6 @@ class KitsuLibraryAutoLinker(
                     logcat(LogPriority.WARN, e) { "Kitsu auto-link failed for '${manga.title}'" }
                     unmatched++
                 }
-
-                // Gentle pacing to avoid tripping Kitsu rate limits
-                delay(REQUEST_DELAY_MS)
             }
 
             withContext(Dispatchers.Main) {
@@ -175,6 +196,7 @@ class KitsuLibraryAutoLinker(
         kitsu: Kitsu,
         manga: Manga,
         useOnlineAliases: Boolean,
+        onRateLimitWait: (Long) -> Unit,
     ): TrackSearch? {
         val normTitle = TitleNormalizer.normalizeTitle(manga.title)
         if (normTitle.isBlank()) return null
@@ -187,49 +209,71 @@ class KitsuLibraryAutoLinker(
                 .forEach(::add)
         }
 
-        // Step 1: Search Kitsu with the manga's title (and cleaned title if different)
-        val initialQueries = LinkedHashSet<String>().apply {
-            add(manga.title.trim())
-            if (normTitle != manga.title.trim().lowercase()) {
-                add(normTitle)
+        // Accumulate all Kitsu results returned across queries so newly discovered AniList/MangaDex
+        // aliases can match romanized Korean/Japanese canonical titles without extra Kitsu calls.
+        val collectedResults = LinkedHashMap<Long, TrackSearch>()
+        val triedQueryKeys = HashSet<String>()
+
+        suspend fun searchAndCollect(rawQuery: String): Pair<TrackSearch, Double>? {
+            val trimmed = rawQuery.trim()
+            val queryKey = TitleNormalizer.compactKey(TitleNormalizer.normalizeTitle(trimmed))
+            if (trimmed.length < 2 || !triedQueryKeys.add(queryKey)) return null
+
+            val results = withKitsuRateLimitRetry(onRateLimitWait) {
+                kitsu.search(trimmed)
             }
-            // Add up to 2 Latin-script alt titles parsed from description
+            for (result in results) {
+                collectedResults.putIfAbsent(result.remote_id, result)
+            }
+            return pickBestResult(collectedResults.values, knownNormalizedTitles)
+        }
+
+        // Step 1: Primary title (and at most 1 distinct description alt title)
+        val initialQueries = buildList {
+            add(manga.title.trim())
             descAlts
-                .filter { it.any { ch -> ch in 'a'..'z' || ch in 'A'..'Z' } }
-                .take(2)
-                .forEach(::add)
+                .firstOrNull { alt ->
+                    val altNorm = TitleNormalizer.normalizeTitle(alt)
+                    altNorm.length >= 4 &&
+                        alt.any { ch -> ch in 'a'..'z' || ch in 'A'..'Z' } &&
+                        TitleNormalizer.compactKey(altNorm) != TitleNormalizer.compactKey(normTitle)
+                }
+                ?.let(::add)
         }
 
         var bestCandidate: Pair<TrackSearch, Double>? = null
         for (query in initialQueries) {
-            val results = kitsu.search(query)
-            val match = pickBestResult(results, knownNormalizedTitles)
+            val match = searchAndCollect(query)
             if (match != null && (bestCandidate == null || match.second > bestCandidate.second)) {
                 bestCandidate = match
-                if (match.second >= 0.98) return match.first
+                if (match.second >= MIN_ACCEPT_SCORE) return match.first
             }
         }
-        if (bestCandidate != null && bestCandidate.second >= MIN_ACCEPT_SCORE) {
-            return bestCandidate.first
-        }
 
-        // Step 2: Cross-reference AniList / MangaDex alternate titles (catches Korean/Japanese aliases)
+        // Step 2: Cross-reference AniList / MangaDex alternate titles (no Kitsu quota cost!)
         if (useOnlineAliases) {
             val resolved = onlineCrossReferencer.resolveAliases(manga.title)
             if (resolved.normalizedAliases.isNotEmpty()) {
                 knownNormalizedTitles.addAll(resolved.normalizedAliases)
+
+                // Re-score Kitsu results already returned from Step 1 against all discovered aliases
+                val cachedAliasMatch = pickBestResult(collectedResults.values, knownNormalizedTitles)
+                if (cachedAliasMatch != null && cachedAliasMatch.second >= MIN_ACCEPT_SCORE) {
+                    return cachedAliasMatch.first
+                }
+
+                // Only query Kitsu again for up to 2 distinct Latin aliases not yet searched
                 val latinAliases = resolved.normalizedAliases
                     .filter { it.length >= 4 && it.any { ch -> ch in 'a'..'z' } }
-                    .distinct()
-                    .take(3)
+                    .distinctBy { TitleNormalizer.compactKey(it) }
+                    .filter { TitleNormalizer.compactKey(it) !in triedQueryKeys }
+                    .take(2)
                 for (alias in latinAliases) {
-                    val results = kitsu.search(alias)
-                    val match = pickBestResult(results, knownNormalizedTitles)
+                    val match = searchAndCollect(alias)
                     if (match != null && (bestCandidate == null || match.second > bestCandidate.second)) {
                         bestCandidate = match
-                        if (match.second >= 0.98) return match.first
+                        if (match.second >= MIN_ACCEPT_SCORE) return match.first
                     }
-                    delay(150L)
                 }
             }
         }
@@ -237,8 +281,53 @@ class KitsuLibraryAutoLinker(
         return bestCandidate?.takeIf { it.second >= MIN_ACCEPT_SCORE }?.first
     }
 
+    private suspend fun <T> withKitsuRateLimitRetry(
+        onRateLimitWait: (Long) -> Unit,
+        block: suspend () -> T,
+    ): T {
+        var attempt = 0
+        while (true) {
+            // Pace every Kitsu API request so bursts never trigger HTTP 429
+            val elapsed = System.currentTimeMillis() - lastKitsuRequestAtMs
+            if (elapsed < KITSU_REQUEST_SPACING_MS) {
+                delay(KITSU_REQUEST_SPACING_MS - elapsed)
+            }
+            lastKitsuRequestAtMs = System.currentTimeMillis()
+
+            try {
+                return block()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                if (!isRateLimited(e) || attempt >= RATE_LIMIT_BACKOFF_MS.size) {
+                    throw e
+                }
+                val waitMs = RATE_LIMIT_BACKOFF_MS[attempt++]
+                logcat(LogPriority.WARN) {
+                    "Kitsu rate limit (429) hit; backing off ${waitMs / 1000}s before retry #$attempt"
+                }
+                onRateLimitWait(waitMs / 1000L)
+                delay(waitMs)
+            }
+        }
+    }
+
+    private fun isRateLimited(error: Throwable): Boolean {
+        var current: Throwable? = error
+        var depth = 0
+        while (current != null && depth < 6) {
+            if (current is HttpException && current.code == 429) return true
+            if (current is ApolloHttpException && current.statusCode == 429) return true
+            val msg = current.message
+            if (msg != null && ("429" in msg || "too many requests" in msg.lowercase())) return true
+            current = current.cause
+            depth++
+        }
+        return false
+    }
+
     private fun pickBestResult(
-        results: List<TrackSearch>,
+        results: Collection<TrackSearch>,
         knownNormalizedTitles: Set<String>,
     ): Pair<TrackSearch, Double>? {
         if (results.isEmpty()) return null
@@ -287,6 +376,7 @@ class KitsuLibraryAutoLinker(
 
     companion object {
         private const val MIN_ACCEPT_SCORE = 0.85
-        private const val REQUEST_DELAY_MS = 350L
+        private const val KITSU_REQUEST_SPACING_MS = 1_100L
+        private val RATE_LIMIT_BACKOFF_MS = longArrayOf(15_000L, 30_000L, 60_000L)
     }
 }

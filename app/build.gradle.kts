@@ -86,6 +86,13 @@ android {
 
         val commonMatchingFallbacks = listOf(release.name)
 
+        create("custom") {
+            initWith(release)
+
+            applicationIdSuffix = ".dev"
+
+            matchingFallbacks.addAll(commonMatchingFallbacks)
+        }
         create("foss") {
             initWith(release)
 
@@ -119,6 +126,7 @@ android {
     }
 
     sourceSets {
+        getByName("custom").res.directories.add("src/debug/res")
         getByName("nightly").res.directories.add("src/debug/res")
         getByName("benchmark").res.directories.add("src/debug/res")
     }

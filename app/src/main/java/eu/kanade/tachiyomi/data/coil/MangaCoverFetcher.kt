@@ -54,6 +54,9 @@ class MangaCoverFetcher(
     private val getSource: suspend () -> HttpSource?,
     private val callFactoryLazy: Lazy<Call.Factory>,
     private val imageLoader: ImageLoader,
+    private val mangaId: Long? = null,
+    private val coverFileForUrl: ((String) -> File?)? = null,
+    private val coverRefresher: LibraryCoverRefresher? = null,
 ) : Fetcher {
 
     private val diskCacheKey: String
@@ -80,12 +83,12 @@ class MangaCoverFetcher(
         }
     }
 
-    private fun fileLoader(file: File): FetchResult {
+    private fun fileLoader(file: File, cacheKey: String = diskCacheKey): FetchResult {
         return SourceFetchResult(
             source = ImageSource(
                 file = file.toOkioPath(),
                 fileSystem = FileSystem.SYSTEM,
-                diskCacheKey = diskCacheKey,
+                diskCacheKey = cacheKey,
             ),
             mimeType = "image/*",
             dataSource = DataSource.DISK,
@@ -133,14 +136,39 @@ class MangaCoverFetcher(
                 )
             }
 
-            // Fetch from network
-            val response = executeNetworkRequest()
+            // Fetch from network (auto-healing stale library cover URLs on CDN/domain failures)
+            var activeCoverFile = libraryCoverCacheFile
+            var activeCacheKey = diskCacheKey
+            val response = try {
+                executeNetworkRequest(url!!)
+            } catch (e: IOException) {
+                val refreshedUrl = if (
+                    isLibraryManga &&
+                    mangaId != null &&
+                    coverRefresher != null &&
+                    options.networkCachePolicy.readEnabled
+                ) {
+                    coverRefresher.refreshStaleCoverUrl(mangaId, url!!)
+                } else {
+                    null
+                }
+                if (refreshedUrl != null) {
+                    activeCoverFile = coverFileForUrl?.invoke(refreshedUrl) ?: libraryCoverCacheFile
+                    activeCacheKey = refreshedUrl
+                    if (activeCoverFile?.exists() == true && options.diskCachePolicy.readEnabled) {
+                        return fileLoader(activeCoverFile, activeCacheKey)
+                    }
+                    executeNetworkRequest(refreshedUrl)
+                } else {
+                    throw e
+                }
+            }
             val responseBody = checkNotNull(response.body) { "Null response source" }
             try {
                 // Read from cover cache after library manga cover updated
-                val responseCoverCache = writeResponseToCoverCache(response, libraryCoverCacheFile)
+                val responseCoverCache = writeResponseToCoverCache(response, activeCoverFile)
                 if (responseCoverCache != null) {
-                    return fileLoader(responseCoverCache)
+                    return fileLoader(responseCoverCache, activeCacheKey)
                 }
 
                 // Read from disk cache
@@ -169,20 +197,22 @@ class MangaCoverFetcher(
         }
     }
 
-    private suspend fun executeNetworkRequest(): Response {
+    private suspend fun executeNetworkRequest(requestUrl: String): Response {
         val source = getSource()
         val client = source?.client ?: callFactoryLazy.value
-        val response = client.newCall(newRequest(source)).await()
+        val response = client.newCall(newRequest(source, requestUrl)).await()
         if (!response.isSuccessful && response.code != HTTP_NOT_MODIFIED) {
+            val statusCode = response.code
+            val statusMsg = response.message
             response.close()
-            throw IOException(response.message)
+            throw IOException("HTTP $statusCode $statusMsg".trim())
         }
         return response
     }
 
-    private fun newRequest(source: HttpSource?): Request {
+    private fun newRequest(source: HttpSource?, requestUrl: String): Request {
         val request = Request.Builder().apply {
-            url(url!!)
+            url(requestUrl)
 
             val sourceHeaders = source?.headers
             if (sourceHeaders != null) {
@@ -302,6 +332,7 @@ class MangaCoverFetcher(
         private val callFactoryLazy: Lazy<Call.Factory>,
         private val coverCache: CoverCache,
         private val sourceManager: SourceManager,
+        private val coverRefresher: LibraryCoverRefresher? = null,
     ) : Fetcher.Factory<Manga> {
 
         override fun create(data: Manga, options: Options, imageLoader: ImageLoader): Fetcher {
@@ -315,6 +346,9 @@ class MangaCoverFetcher(
                 getSource = { sourceManager.get(data.source) as? HttpSource },
                 callFactoryLazy = callFactoryLazy,
                 imageLoader = imageLoader,
+                mangaId = data.id,
+                coverFileForUrl = { coverCache.getCoverFile(it) },
+                coverRefresher = coverRefresher,
             )
         }
     }
@@ -323,6 +357,7 @@ class MangaCoverFetcher(
         private val callFactoryLazy: Lazy<Call.Factory>,
         private val coverCache: CoverCache,
         private val sourceManager: SourceManager,
+        private val coverRefresher: LibraryCoverRefresher? = null,
     ) : Fetcher.Factory<MangaCover> {
 
         override fun create(data: MangaCover, options: Options, imageLoader: ImageLoader): Fetcher {
@@ -336,6 +371,9 @@ class MangaCoverFetcher(
                 getSource = { sourceManager.get(data.sourceId) as? HttpSource },
                 callFactoryLazy = callFactoryLazy,
                 imageLoader = imageLoader,
+                mangaId = data.mangaId,
+                coverFileForUrl = { coverCache.getCoverFile(it) },
+                coverRefresher = coverRefresher,
             )
         }
     }

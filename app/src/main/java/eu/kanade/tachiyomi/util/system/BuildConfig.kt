@@ -17,7 +17,7 @@ val isNightlyBuildType: Boolean
     inline get() = BuildConfig.BUILD_TYPE == "nightly"
 
 val isReleaseBuildType: Boolean
-    inline get() = BuildConfig.BUILD_TYPE == "release"
+    inline get() = BuildConfig.BUILD_TYPE == "release" || BuildConfig.BUILD_TYPE == "custom"
 
 val isFossBuildType: Boolean
     inline get() = BuildConfig.BUILD_TYPE == "foss"
