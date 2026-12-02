@@ -26,11 +26,11 @@ permissions:
 jobs:
   sync_and_release:
     name: Sync Upstream & Release APK
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
 
     steps:
       - name: Checkout fork
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           token: ${{ secrets.GITHUB_TOKEN }}
@@ -39,6 +39,8 @@ jobs:
         id: check
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          FORCE_RELEASE: ${{ inputs.force_release || 'false' }}
+          TAG_OVERRIDE: ${{ inputs.release_tag_override || '' }}
         run: |
           set -euo pipefail
 
@@ -53,34 +55,52 @@ jobs:
           echo "latest_fork_tag=$LATEST_FORK_TAG" >> "$GITHUB_OUTPUT"
           echo "Latest fork release tag: ${LATEST_FORK_TAG:-<none>}"
 
+          # Determine if UPSTREAM_TAG is newer than LATEST_FORK_TAG using SemVer
+          IS_NEW_RELEASE=$(python3 - "$UPSTREAM_TAG" "$LATEST_FORK_TAG" <<'PY'
+          import re, sys
+
+          def parse(tag: str):
+              base = tag.split("-", 1)[0]
+              cleaned = re.sub(r"[^0-9.]", "", base)
+              return [int(x) for x in cleaned.split(".") if x.isdigit()]
+
+          upstream, fork = sys.argv[1], sys.argv[2]
+          if not fork:
+              print("true")
+              sys.exit(0)
+          u, f = parse(upstream), parse(fork)
+          m = max(len(u), len(f))
+          u += [0] * (m - len(u))
+          f += [0] * (m - len(f))
+          print("true" if u > f else "false")
+          PY
+          )
+          echo "is_new_release=$IS_NEW_RELEASE" >> "$GITHUB_OUTPUT"
+
+          # Upstream Mihon cuts v0.21.x releases on cherry-picked branches while main moves forward.
+          # Always sync against upstream/main rather than older cherry-picked patch tags.
           git remote add upstream https://github.com/mihonapp/mihon.git || git remote set-url upstream https://github.com/mihonapp/mihon.git
-          git fetch upstream --tags
+          git fetch upstream main --tags
 
-          ALREADY_MERGED=false
-          if git merge-base --is-ancestor "refs/tags/$UPSTREAM_TAG" HEAD; then
-            ALREADY_MERGED=true
+          HAS_NEW_UPSTREAM_COMMITS=false
+          if ! git merge-base --is-ancestor upstream/main HEAD; then
+            HAS_NEW_UPSTREAM_COMMITS=true
           fi
-          echo "already_merged=$ALREADY_MERGED" >> "$GITHUB_OUTPUT"
+          echo "has_new_upstream_commits=$HAS_NEW_UPSTREAM_COMMITS" >> "$GITHUB_OUTPUT"
+          echo "Upstream main has new commits to merge: $HAS_NEW_UPSTREAM_COMMITS"
 
-          FORCE="${{ inputs.force_release || 'false' }}"
-          OVERRIDE="${{ inputs.release_tag_override || '' }}"
-
-          if [ "$ALREADY_MERGED" = "false" ]; then
-            echo "should_merge=true" >> "$GITHUB_OUTPUT"
+          if [ "$IS_NEW_RELEASE" = "true" ] || [ "$FORCE_RELEASE" = "true" ]; then
             echo "should_build=true" >> "$GITHUB_OUTPUT"
-            echo "target_tag=${OVERRIDE:-$UPSTREAM_TAG}" >> "$GITHUB_OUTPUT"
-          elif [ "$FORCE" = "true" ] || [ -z "$LATEST_FORK_TAG" ]; then
-            echo "should_merge=false" >> "$GITHUB_OUTPUT"
-            echo "should_build=true" >> "$GITHUB_OUTPUT"
-            echo "target_tag=${OVERRIDE:-$UPSTREAM_TAG}" >> "$GITHUB_OUTPUT"
+            echo "should_merge=$HAS_NEW_UPSTREAM_COMMITS" >> "$GITHUB_OUTPUT"
+            echo "target_tag=${TAG_OVERRIDE:-$UPSTREAM_TAG}" >> "$GITHUB_OUTPUT"
           else
-            echo "should_merge=false" >> "$GITHUB_OUTPUT"
             echo "should_build=false" >> "$GITHUB_OUTPUT"
+            echo "should_merge=false" >> "$GITHUB_OUTPUT"
             echo "target_tag=$UPSTREAM_TAG" >> "$GITHUB_OUTPUT"
-            echo "Already synced and released for $UPSTREAM_TAG. Nothing to do."
+            echo "Already released for $UPSTREAM_TAG (fork latest: $LATEST_FORK_TAG). Nothing to do."
           fi
 
-      - name: Merge upstream release tag
+      - name: Merge upstream main
         id: merge
         if: steps.check.outputs.should_merge == 'true'
         env:
@@ -91,7 +111,7 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-          if git merge --no-edit "refs/tags/$UPSTREAM_TAG"; then
+          if git merge --no-edit upstream/main; then
             echo "merge_status=clean" >> "$GITHUB_OUTPUT"
             git push origin HEAD:main
           else
@@ -102,7 +122,7 @@ jobs:
             ISSUE_TITLE="Upstream sync conflict: Mihon $UPSTREAM_TAG"
             EXISTING=$(gh issue list --repo "${{ github.repository }}" --state open --search "$ISSUE_TITLE in:title" --json number --jq '.[0].number // ""')
             {
-              echo "Automated merge of upstream \`mihonapp/mihon\` tag **$UPSTREAM_TAG** hit merge conflicts in:"
+              echo "Automated merge of \`upstream/main\` for Mihon **$UPSTREAM_TAG** hit merge conflicts in:"
               echo ""
               echo '```'
               echo "$CONFLICTS"
@@ -110,8 +130,8 @@ jobs:
               echo ""
               echo "To resolve locally:"
               echo '```bash'
-              echo "git fetch upstream --tags"
-              echo "git merge $UPSTREAM_TAG"
+              echo "git fetch upstream main"
+              echo "git merge upstream/main"
               echo "# resolve conflicts, then:"
               echo "git commit && git push origin main"
               echo '```'
@@ -125,20 +145,56 @@ jobs:
             exit 1
           fi
 
+      - name: Sync APK versionName with target release tag
+        if: steps.check.outputs.should_build == 'true'
+        env:
+          TARGET_TAG: ${{ steps.check.outputs.target_tag }}
+        run: |
+          set -euo pipefail
+          # Keep app/build.gradle.kts untouched in git so future upstream merges stay conflict-free,
+          # while ensuring the built APK reports TARGET_TAG so the in-app updater never loops.
+          python3 - "$TARGET_TAG" <<'PY'
+          import pathlib, re, sys
+
+          target_ver = sys.argv[1].lstrip("vV").split("-", 1)[0]
+          gradle_file = pathlib.Path("app/build.gradle.kts")
+          text = gradle_file.read_text()
+
+          match = re.search(r'(versionName\s*=\s*")([^"]+)(")', text)
+          if not match:
+              sys.exit("Could not locate versionName in app/build.gradle.kts")
+
+          current_ver = match.group(2)
+          def parse(v: str):
+              return [int(x) for x in re.sub(r"[^0-9.]", "", v).split(".") if x.isdigit()]
+
+          t, c = parse(target_ver), parse(current_ver)
+          m = max(len(t), len(c))
+          t += [0] * (m - len(t))
+          c += [0] * (m - len(c))
+
+          if t > c:
+              updated = text[:match.start()] + f'{match.group(1)}{target_ver}{match.group(3)}' + text[match.end():]
+              gradle_file.write_text(updated)
+              print(f"Updated build versionName for release APK: {current_ver} -> {target_ver}")
+          else:
+              print(f"Keeping build versionName: {current_ver} (target tag: {target_ver})")
+          PY
+
       - name: Set up JDK
         if: steps.check.outputs.should_build == 'true'
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           java-version-file: .github/.java-version
           distribution: temurin
 
       - name: Set up Gradle
         if: steps.check.outputs.should_build == 'true'
-        uses: gradle/actions/setup-gradle@v4
+        uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
 
       - name: Run unit tests
         if: steps.check.outputs.should_build == 'true'
-        run: ./gradlew :app:testDebugUnitTest -Penable-updater=true -Pinclude-telemetry=false --no-daemon
+        run: ./gradlew :app:testDebugUnitTest :domain:testDebugUnitTest -Penable-updater=true -Pinclude-telemetry=false --no-daemon
 
       - name: Decode signing keystore
         if: steps.check.outputs.should_build == 'true'

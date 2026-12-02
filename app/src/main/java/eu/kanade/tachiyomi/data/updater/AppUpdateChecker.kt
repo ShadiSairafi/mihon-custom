@@ -39,7 +39,7 @@ class AppUpdateChecker(
 val GITHUB_REPO: String = "ShadiSairafi/mihon-custom"
 
 val RELEASE_TAG: String by lazy {
-    "v${BuildConfig.VERSION_NAME}"
+    "v${BuildConfig.VERSION_NAME.substringBefore("-")}"
 }
 
 val RELEASE_URL = "https://github.com/$GITHUB_REPO/releases/tag/$RELEASE_TAG"
